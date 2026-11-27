@@ -71,6 +71,12 @@ import {
 import { withUsageFetchFailure } from "./usage-fetch-failure.js";
 import { fetchClaudeNativeQuota } from "./claude-native-quota.js";
 import { traceInput } from "../lib/input-trace.js";
+import { resolveJcodeAuthFilePath } from "../lib/jcode-home.js";
+import {
+  authSourceFromClaudeResolution,
+  createJcodeClaudeCredentialBroker,
+  JCODE_CLAUDE_SOURCE,
+} from "./jcode-claude-credential.js";
 
 const API_URL = "https://api.anthropic.com/api/oauth/usage";
 const PROFILE_API_URL = "https://api.anthropic.com/api/oauth/profile";
@@ -90,7 +96,7 @@ const FIVE_HOURS_SECONDS = 18_000;
 const SEVEN_DAYS_SECONDS = 604_800;
 
 type ClaudeCredentials = {
-  source: "env" | "oauth-file" | "keychain";
+  source: "env" | "oauth-file" | "keychain" | typeof JCODE_CLAUDE_SOURCE;
   accessToken: string;
   plan?: string;
   expiresAt?: number;
@@ -891,7 +897,12 @@ async function attemptClaudeQuota(
   locations: ClaudeProfileLocations,
   lane: ClaudeLane,
 ): Promise<ClaudeQuotaPass> {
-  const credentialStates = await readCredentialStates(options, locations, lane);
+  const credentialStates = await readCredentialStates(
+    options,
+    locations,
+    lane,
+    false,
+  );
   const credentialCandidates = credentialStates
     .filter(
       (
@@ -907,6 +918,16 @@ async function attemptClaudeQuota(
         return -1;
       if (b.credentials.source === "env" && a.credentials.source !== "env")
         return 1;
+      if (
+        a.credentials.source === JCODE_CLAUDE_SOURCE &&
+        b.credentials.source !== JCODE_CLAUDE_SOURCE
+      )
+        return 1;
+      if (
+        b.credentials.source === JCODE_CLAUDE_SOURCE &&
+        a.credentials.source !== JCODE_CLAUDE_SOURCE
+      )
+        return -1;
       if (process.platform === "darwin") {
         if (
           a.credentials.source === "keychain" &&
@@ -947,6 +968,7 @@ async function attemptClaudeQuota(
 
   let definitiveFailure: ClaudeFailure | undefined;
   let definitiveFailureIsEnv = false;
+  let definitiveFailureIsJcode = false;
   let transientFailure: ClaudeFailure | undefined;
   let transientFailureIsEnv = false;
   let confirmedExpiryFailure: ClaudeFailure | undefined;
@@ -1039,6 +1061,8 @@ async function attemptClaudeQuota(
           if (!definitiveFailure) {
             definitiveFailure = failure;
             definitiveFailureIsEnv = credential.source === "env";
+            definitiveFailureIsJcode =
+              credential.source === JCODE_CLAUDE_SOURCE;
           }
           // The env token names the account a live session actually uses, so
           // its own definitive rejection is a verdict on that session: it must
@@ -1154,6 +1178,7 @@ async function attemptClaudeQuota(
     failure,
     refreshableExpiredRejected:
       failure === definitiveFailure &&
+      !definitiveFailureIsJcode &&
       failure.authStatus === "expired_refreshable",
     keychainWithheld: credentialStates.some(
       (state) =>
@@ -1292,7 +1317,7 @@ async function inspectClaudeProfileAuth(
   locations: ClaudeProfileLocations,
   lane: ClaudeLane,
 ): Promise<AuthProviderReport> {
-  const states = await readCredentialStates(options, locations, lane);
+  const states = await readCredentialStates(options, locations, lane, true);
   const sources = states.map((state): AuthSourceReport => {
     if (state.status === "available") {
       return {
@@ -1300,7 +1325,9 @@ async function inspectClaudeProfileAuth(
         path:
           state.credentials.source === "oauth-file"
             ? locations.credentialFile
-            : undefined,
+            : state.credentials.source === JCODE_CLAUDE_SOURCE
+              ? resolveJcodeAuthFilePath()
+              : undefined,
         status: "available",
       };
     }
@@ -1480,6 +1507,7 @@ async function readCredentialStates(
   options: ProviderOptions,
   locations: ClaudeProfileLocations,
   lane: ClaudeLane,
+  includeMissingJcode: boolean,
 ): Promise<CredentialState[]> {
   const states: CredentialState[] = [];
 
@@ -1503,20 +1531,66 @@ async function readCredentialStates(
     const selection = await listKeychainItem(locations, lane.keychain);
     if (selection.status === "missing") {
       states.push(keychainPresenceState("missing"));
-      return states;
-    }
-    // Inconclusive metadata never establishes sign-out. The exact vendor
-    // service/account lookup still searches the whole Keychain search list.
-    if (selection.status === "present")
-      locations = withDiscoveredKeychainItem(locations, selection.item);
-    if (options.allowKeychainPrompt || hasKeychainAccessMarker(locations)) {
-      states.push(await readKeychainCredentialState(locations));
     } else {
-      states.push(await readSkippedKeychainCredentialState(locations));
+      // Inconclusive metadata never establishes sign-out. The exact vendor
+      // service/account lookup still searches the whole Keychain search list.
+      if (selection.status === "present")
+        locations = withDiscoveredKeychainItem(locations, selection.item);
+      if (options.allowKeychainPrompt || hasKeychainAccessMarker(locations)) {
+        states.push(await readKeychainCredentialState(locations));
+      } else {
+        states.push(await readSkippedKeychainCredentialState(locations));
+      }
+    }
+  }
+
+  if (
+    lane.envEligible &&
+    locations.credentialFile !== undefined &&
+    locations.acceptsOpaqueDefaultItem
+  ) {
+    const jcodeState = await readJcodeClaudeCredentialState();
+    if (includeMissingJcode || jcodeState.status !== "missing") {
+      states.push(jcodeState);
     }
   }
 
   return states;
+}
+
+async function readJcodeClaudeCredentialState(): Promise<CredentialState> {
+  const resolution = await createJcodeClaudeCredentialBroker().resolve();
+  if (resolution.status === "available") {
+    return {
+      status: "available",
+      credentials: {
+        source: JCODE_CLAUDE_SOURCE,
+        ...resolution.credentials,
+      },
+    };
+  }
+  const source = authSourceFromClaudeResolution(resolution);
+  if (resolution.status === "expired") {
+    return {
+      status: "expired",
+      credentials: {
+        source: JCODE_CLAUDE_SOURCE,
+        ...resolution.credentials,
+      },
+      source,
+      refreshable: resolution.refreshable,
+    };
+  }
+  if (resolution.status === "error") {
+    return {
+      status: "skipped",
+      source,
+    };
+  }
+  return {
+    status: resolution.status === "missing" ? "missing" : "invalid",
+    source,
+  };
 }
 
 async function readSkippedKeychainCredentialState(

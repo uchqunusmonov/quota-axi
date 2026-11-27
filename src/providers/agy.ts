@@ -35,6 +35,15 @@ import {
   statusFromError,
   successProvider,
 } from "./common.js";
+import {
+  createJcodeAntigravityBroker,
+  JCODE_ANTIGRAVITY_NOT_CONFIGURED,
+  JCODE_ANTIGRAVITY_SOURCE,
+  JcodeAntigravityAuthRejectedError,
+  JcodeAntigravityMalformedError,
+  JcodeAntigravityRateLimitError,
+  type JcodeAntigravityBroker,
+} from "./jcode-antigravity-credential.js";
 
 const QUOTA_SUMMARY_PATH =
   "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
@@ -87,6 +96,7 @@ export type AgyProbeRuntime = {
     path: string,
     timeoutMs: number,
   ): Promise<unknown>;
+  jcodeAntigravity?: JcodeAntigravityBroker;
 };
 
 /**
@@ -111,7 +121,8 @@ export const agyAdapter: ProviderAdapter = {
   isUncertainSkip: (attempt) =>
     attempt.error !== AGY_CLI_NOT_INSTALLED &&
     attempt.error !== AGY_NOT_RUNNING &&
-    attempt.error !== AGY_PROCESS_DISCOVERY_UNAVAILABLE,
+    attempt.error !== AGY_PROCESS_DISCOVERY_UNAVAILABLE &&
+    attempt.error !== JCODE_ANTIGRAVITY_NOT_CONFIGURED,
   fetchQuota,
   inspectAuth,
 };
@@ -187,6 +198,113 @@ export async function fetchQuotaWithRuntime(
     };
   }
 
+  let retryAfter: string | undefined;
+  let jcodeAuthStatus: ProviderQuota["state"]["authStatus"];
+  if (runtime.jcodeAntigravity) {
+    const resolution = await runtime.jcodeAntigravity.resolve();
+    if (resolution.status === "available" || resolution.status === "expired") {
+      try {
+        const quota = await runtime.jcodeAntigravity.fetchQuota(
+          resolution.credentials,
+        );
+        attempts.push({ source: JCODE_ANTIGRAVITY_SOURCE, status: "success" });
+        return successProvider({
+          provider: "agy",
+          label: "Antigravity",
+          source: "oauth",
+          account: quota.account,
+          windows: quota.windows,
+          refreshedAt: quota.refreshedAt,
+          sourcesTried: sourceNames(attempts),
+          attempts,
+        });
+      } catch (error) {
+        if (error instanceof JcodeAntigravityAuthRejectedError) {
+          if (resolution.status === "expired" && resolution.refreshable) {
+            jcodeAuthStatus = "expired_refreshable";
+            const softError = new AgySoftExpiryError(
+              "Jcode Antigravity access token expired",
+            );
+            attempts.push({
+              source: JCODE_ANTIGRAVITY_SOURCE,
+              status: "failed",
+              error: "credentials_expired_refreshable",
+            });
+            finalFailure =
+              attempts[0]?.status === "skipped" &&
+              attempts[1]?.status === "skipped"
+                ? softError
+                : strongerFailure(finalFailure, softError);
+          } else {
+            jcodeAuthStatus = "unusable";
+            const authError = new AgyHttpError(error.status);
+            attempts.push({
+              source: JCODE_ANTIGRAVITY_SOURCE,
+              status: "failed",
+              error: authError.message,
+            });
+            finalFailure =
+              attempts[0]?.status === "skipped" &&
+              attempts[1]?.status === "skipped"
+                ? authError
+                : strongerFailure(finalFailure, authError);
+          }
+        } else if (error instanceof JcodeAntigravityRateLimitError) {
+          retryAfter = error.retryAfter;
+          const rateError = new AgyHttpError(429);
+          attempts.push({
+            source: JCODE_ANTIGRAVITY_SOURCE,
+            status: "failed",
+            error: rateError.message,
+          });
+          finalFailure =
+            attempts[0]?.status === "skipped" &&
+            attempts[1]?.status === "skipped"
+              ? rateError
+              : strongerFailure(finalFailure, rateError);
+        } else {
+          const wrapped =
+            error instanceof JcodeAntigravityMalformedError
+              ? new AgyMalformedResponseError(error.message)
+              : new AgyUnavailableError(errorMessage(error));
+          attempts.push({
+            source: JCODE_ANTIGRAVITY_SOURCE,
+            status: "failed",
+            error: wrapped.message,
+          });
+          finalFailure =
+            attempts[0]?.status === "skipped" &&
+            attempts[1]?.status === "skipped"
+              ? wrapped
+              : strongerFailure(finalFailure, wrapped);
+        }
+      }
+    } else if (resolution.status === "missing") {
+      attempts.push({
+        source: JCODE_ANTIGRAVITY_SOURCE,
+        status: "skipped",
+        error: JCODE_ANTIGRAVITY_NOT_CONFIGURED,
+        degraded: false,
+      });
+    } else {
+      const message =
+        resolution.status === "error"
+          ? "Jcode Antigravity credential unreadable"
+          : "Jcode Antigravity credential invalid";
+      const credentialError = new Error(message);
+      attempts.push({
+        source: JCODE_ANTIGRAVITY_SOURCE,
+        status: "failed",
+        error: message,
+        credentialPresent: true,
+      });
+      finalFailure =
+        attempts[0]?.status === "skipped" && attempts[1]?.status === "skipped"
+          ? credentialError
+          : strongerFailure(finalFailure, credentialError);
+    }
+  }
+
   const finalError = errorMessage(finalFailure);
   if (isDefinitelyUninstalled(attempts)) {
     try {
@@ -199,7 +317,10 @@ export async function fetchQuotaWithRuntime(
     const stale = cached
       ? staleFromCache(cached, finalError, sourceNames(attempts), attempts)
       : undefined;
-    if (stale) return stale;
+    if (stale) {
+      if (jcodeAuthStatus) stale.state.authStatus = jcodeAuthStatus;
+      return stale;
+    }
   } else if (isDefinitiveAuthFailure(finalFailure)) {
     try {
       deleteCachedProvider("agy");
@@ -208,14 +329,17 @@ export async function fetchQuotaWithRuntime(
     }
   }
 
-  return failedProvider({
+  const report = failedProvider({
     provider: "agy",
     label: "Antigravity",
     status: statusForFailure(finalFailure),
     error: finalError,
+    retryAfter,
     sourcesTried: sourceNames(attempts),
     attempts,
   });
+  if (jcodeAuthStatus) report.state.authStatus = jcodeAuthStatus;
+  return report;
 }
 
 export async function inspectAuth(
@@ -227,32 +351,30 @@ export async function inspectAuth(
 export async function inspectAuthWithRuntime(
   runtime: AgyProbeRuntime,
 ): Promise<AuthProviderReport> {
+  const sources: AuthProviderReport["sources"] = [];
   try {
     const { endpoints } = await discoverAgyEndpoints(
       runtime,
       createProbeDeadline(),
     );
-    return {
-      provider: "agy",
-      sources: [
-        {
-          source: "loopback",
-          status: endpoints.length > 0 ? "available" : "missing",
-        },
-      ],
-    };
+    sources.push({
+      source: "loopback",
+      status: endpoints.length > 0 ? "available" : "missing",
+    });
   } catch (error) {
-    return {
-      provider: "agy",
-      sources: [
-        {
-          source: "loopback",
-          status: "error",
-          error: errorMessage(error),
-        },
-      ],
-    };
+    sources.push({
+      source: "loopback",
+      status: "error",
+      error: errorMessage(error),
+    });
   }
+  if (runtime.jcodeAntigravity) {
+    sources.push(await runtime.jcodeAntigravity.inspect());
+  }
+  return {
+    provider: "agy",
+    sources,
+  };
 }
 
 async function fetchCliQuota(runtime: AgyProbeRuntime): Promise<{
@@ -1229,18 +1351,25 @@ function failureRank(error: unknown): number {
  * (Windows), does not meet this test and continues to use the stale fallback.
  */
 function isDefinitelyUninstalled(attempts: readonly SourceAttempt[]): boolean {
-  return (
-    attempts.length === 2 &&
+  const cliAndLoopbackAbsent =
     attempts[0]?.source === "cli" &&
     attempts[0]?.status === "skipped" &&
     attempts[0]?.error === AGY_CLI_NOT_INSTALLED &&
     attempts[1]?.source === "loopback" &&
     attempts[1]?.status === "skipped" &&
-    attempts[1]?.error === AGY_NOT_RUNNING
+    attempts[1]?.error === AGY_NOT_RUNNING;
+  if (!cliAndLoopbackAbsent) return false;
+  if (attempts.length === 2) return true;
+  return (
+    attempts.length === 3 &&
+    attempts[2]?.source === JCODE_ANTIGRAVITY_SOURCE &&
+    attempts[2]?.status === "skipped" &&
+    attempts[2]?.error === JCODE_ANTIGRAVITY_NOT_CONFIGURED
   );
 }
 
 function staleEligibleFailure(error: unknown): boolean {
+  if (error instanceof AgySoftExpiryError) return true;
   if (error instanceof AgyCsrfError) return false;
   if (error instanceof AgyHttpError)
     return error.status === 429 || error.status >= 500;
@@ -1248,6 +1377,7 @@ function staleEligibleFailure(error: unknown): boolean {
 }
 
 function isDefinitiveAuthFailure(error: unknown): boolean {
+  if (error instanceof AgySoftExpiryError) return false;
   if (error instanceof AgyCsrfError) return false;
   return statusForError(errorMessage(error)) === "auth_required";
 }
@@ -1286,6 +1416,8 @@ function withinProbeBudget<T>(
 }
 
 class AgyUnavailableError extends Error {}
+
+class AgySoftExpiryError extends AgyUnavailableError {}
 
 class AgyCsrfError extends AgyUnavailableError {}
 
@@ -1334,4 +1466,5 @@ const defaultRuntime: AgyProbeRuntime = {
   },
   execFileText,
   requestJson: requestLoopbackJson,
+  jcodeAntigravity: createJcodeAntigravityBroker(),
 };

@@ -254,12 +254,23 @@ describe("OpenRouter provider", () => {
   });
 
   it("enumerates the environment source even when unset", () => {
-    expect(resolveOpenRouterCredentials({}, "/missing/auth.json")).toEqual([
+    expect(
+      resolveOpenRouterCredentials(
+        {},
+        "/missing/auth.json",
+        "/missing/openrouter.env",
+      ),
+    ).toEqual([
       { status: "missing", source: "env:OPENROUTER_API_KEY" },
       {
         status: "missing",
         source: "pi:openrouter",
         path: "/missing/auth.json",
+      },
+      {
+        status: "missing",
+        source: "jcode:openrouter.env",
+        path: "/missing/openrouter.env",
       },
     ]);
   });

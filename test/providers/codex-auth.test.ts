@@ -1121,12 +1121,18 @@ describe("Codex credential-state reporting", () => {
     expect(result.state.sourcesTried).toEqual([
       "oauth",
       "pi:openai-codex",
+      "jcode:openai-auth",
       "cli-rpc",
     ]);
     expect(result.attempts).toEqual([
       { source: "oauth", status: "skipped", error: "credentials_missing" },
       {
         source: "pi:openai-codex",
+        status: "skipped",
+        error: "credentials_missing",
+      },
+      {
+        source: "jcode:openai-auth",
         status: "skipped",
         error: "credentials_missing",
       },

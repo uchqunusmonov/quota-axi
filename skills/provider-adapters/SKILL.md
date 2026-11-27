@@ -16,6 +16,7 @@ This reference details the credential sources, endpoint contracts, quota window 
   1. `env` (`CLAUDE_CODE_OAUTH_TOKEN`): Takes top precedence because Claude Code resolves environment tokens before opening local stores. It has no `expiresAt` or refresh token; never invent either and never route it through delegated refresh. `claudeEnvOauthToken` in `src/lib/claude-profile.ts` is the single reader. `claudeCredentialContextId` includes an env marker to prevent serving stored-credential cache snapshots for environment sessions.
   2. `oauth-file`: Reads the local profile credentials file.
   3. `keychain`: macOS Keychain item matching Claude Code's validated user account selector. Ambiguous service-only queries are forbidden. Value reads require an existing non-secret access marker (`0600`) or `--allow-keychain-prompt`. Keychain failures (including exit 44) must never retire the cache.
+  4. `jcode:auth.json`: Read-only fallback to `$JCODE_HOME/auth.json` (default `~/.jcode/auth.json`) when neither `CLAUDE_CONFIG_DIR` nor `CLAUDE_SECURESTORAGE_CONFIG_DIR` is set (and outside `--profile-only` / extra `QUOTA_AXI_CLAUDE_PROFILES` lanes). Rejects `sk-ant-api*` API keys, checks refresh-token presence only, and never runs Claude Code's delegated refresh.
 - **Quota Windows**:
   - Windows can include `five_hour`, `seven_day`, `seven_day_opus`, and `extra_usage`.
   - When the OAuth usage payload includes a `limits` array, that array is authoritative over top-level fields. It exposes active limits, including model-scoped limits (e.g. Fable) via `scope.model.display_name`, assigned window ID `model:<slug>`.
@@ -30,7 +31,8 @@ This reference details the credential sources, endpoint contracts, quota window 
 - **Credential Sources** (evaluated in order):
   1. Native `$CODEX_HOME/auth.json` or `~/.codex/auth.json` OAuth.
   2. Pi `openai-codex` and any sibling `openai-codex-*` entries in the same Pi `auth.json`.
-  3. CLI fallback via the `app-server` JSON-RPC probe.
+  3. Jcode `jcode:openai-auth`: `$JCODE_HOME/openai-auth.json` (default `~/.jcode/openai-auth.json`) OAuth entry (outside `--profile-only` and extra `QUOTA_AXI_CODEX_HOMES` lanes), read-only, refresh-token presence only.
+  4. CLI fallback via the `app-server` JSON-RPC probe.
 - **Multi-Account Lanes**:
   - `src/providers/accounts.ts` collects distinct Pi entries and the native `codex-home` lane; opt-in `QUOTA_AXI_CODEX_HOMES` adds isolated listed-home lanes. User-facing semantics are documented in [README Codex homes](../../README.md#codex-homes).
   - Accounts are matched and deduplicated on the ChatGPT account ID reported by the probe/store, never on email or token strings.
@@ -121,11 +123,11 @@ This reference details the credential sources, endpoint contracts, quota window 
 
 ## 9. Google Antigravity (`agy`)
 
-- **Discovery & Transport**: Prefers installed CLI command `agy -p "/quota" --output-format json` (bounded read, not an agent session). Falls back to active loopback endpoint.
+- **Discovery & Transport**: Prefers installed CLI command `agy -p "/quota" --output-format json` (bounded read, not an agent session). Falls back to active loopback endpoint, then to Jcode's `$JCODE_HOME/antigravity_oauth.json` (`jcode:antigravity`) calling Cloud Code Assist `fetchAvailableModels` via `providerFetch` for per-model `model:<slug>` windows.
 - **CSRF Handling**: Loopback 401 with `missing CSRF token` is treated as `unavailable`, preserving disk cache.
 - **Stale Resets**: Readings with `resetsAt` in the past are marked stale.
-- **Safety**: Antigravity is strictly read-only: never reads memory, signs in, mutates config, or contacts unowned ports.
-- **Uninstall Detection**: Cache is retired (not served) when the `agy` CLI is absent and no Antigravity process is running. An installed-but-stopped CLI still uses the stale fallback cache.
+- **Safety**: Antigravity is strictly read-only: never reads memory, signs in, exchanges refresh tokens, mutates config, or contacts unowned ports.
+- **Uninstall Detection**: Cache is retired (not served) when the `agy` CLI is absent, no Antigravity process is running, and Jcode Antigravity OAuth is not configured. An installed-but-stopped CLI still uses the stale fallback cache.
 
 ---
 
@@ -150,7 +152,7 @@ This reference details the credential sources, endpoint contracts, quota window 
 
 ## 12. DeepSeek & OpenRouter (`deepseek`, `openrouter`)
 
-- **Credential Skeleton**: Shared env + Pi credential handling in `src/providers/env-pi-credential.ts` on top of `src/lib/pi-agent-dir.ts`.
+- **Credential Skeleton**: Shared env + Pi + Jcode `.env` credential handling in `src/providers/env-pi-credential.ts` on top of `src/lib/pi-agent-dir.ts` and `src/lib/jcode-home.ts` (`jcode:deepseek.env`, `jcode:openrouter.env`).
 - **Semantics**: Expose key caps or balances as raw credits with unknown effective semantics, never invented model headroom.
 
 ---

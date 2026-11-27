@@ -1,5 +1,9 @@
 import { readJsonFileResult, type JsonFileReadResult } from "../lib/fs.js";
 import { readBoundedResponseBody } from "../lib/http.js";
+import {
+  readJcodeEnvFileSecretSync,
+  resolveJcodeEnvFilePath,
+} from "../lib/jcode-home.js";
 import { resolvePiAuthFilePath } from "../lib/pi-agent-dir.js";
 import { classifyPiAuthEntry } from "../lib/pi-auth-store.js";
 import { usableLiteralSecret } from "../lib/secret.js";
@@ -29,6 +33,8 @@ export type EnvPiCredentialSources = {
   envSource: string;
   piProviderId: string;
   piSource: string;
+  jcodeEnvFile?: string;
+  jcodeSource?: string;
 };
 
 /**
@@ -84,6 +90,7 @@ export function resolveEnvPiCredentials(
   sources: EnvPiCredentialSources,
   environment: Readonly<Record<string, string | undefined>> = process.env,
   path = resolvePiAuthFilePath(),
+  jcodePath?: string,
 ): EnvPiCredentialResolution[] {
   const credentials: EnvPiCredentialResolution[] = [];
   pushEnvCredential(
@@ -105,6 +112,27 @@ export function resolveEnvPiCredentials(
         path,
       ),
   );
+  if (sources.jcodeEnvFile && sources.jcodeSource) {
+    const envFilePath =
+      jcodePath ?? resolveJcodeEnvFilePath(sources.jcodeEnvFile, environment);
+    const jcodeResolution = readJcodeEnvFileSecretSync(envFilePath, [
+      sources.envVar,
+    ]);
+    credentials.push(
+      jcodeResolution.status === "available"
+        ? {
+            status: "available",
+            key: jcodeResolution.key,
+            source: sources.jcodeSource,
+            path: envFilePath,
+          }
+        : {
+            status: jcodeResolution.status,
+            source: sources.jcodeSource,
+            path: envFilePath,
+          },
+    );
+  }
   return credentials;
 }
 

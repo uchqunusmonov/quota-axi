@@ -26,6 +26,7 @@ import {
 export const DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance";
 export const DEEPSEEK_PI_SOURCE = "pi:deepseek";
 export const DEEPSEEK_ENV_SOURCE = "env:DEEPSEEK_API_KEY";
+export const DEEPSEEK_JCODE_SOURCE = "jcode:deepseek.env";
 
 const LABEL = "DeepSeek";
 const DEADLINE_MS = 15_000;
@@ -35,6 +36,8 @@ const DEEPSEEK_SOURCES: EnvPiCredentialSources = {
   envSource: DEEPSEEK_ENV_SOURCE,
   piProviderId: "deepseek",
   piSource: DEEPSEEK_PI_SOURCE,
+  jcodeEnvFile: "deepseek.env",
+  jcodeSource: DEEPSEEK_JCODE_SOURCE,
 };
 
 const CURRENCIES = ["USD", "CNY"] as const;
@@ -58,8 +61,14 @@ export type NormalizedDeepSeekPayload = {
 export function resolveDeepSeekCredentials(
   environment: Readonly<Record<string, string | undefined>> = process.env,
   path?: string,
+  jcodePath?: string,
 ): EnvPiCredentialResolution[] {
-  return resolveEnvPiCredentials(DEEPSEEK_SOURCES, environment, path);
+  return resolveEnvPiCredentials(
+    DEEPSEEK_SOURCES,
+    environment,
+    path,
+    jcodePath,
+  );
 }
 
 export function extractDeepSeekCredential(

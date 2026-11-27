@@ -28,6 +28,7 @@ import {
 export const OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key";
 export const OPENROUTER_PI_SOURCE = "pi:openrouter";
 export const OPENROUTER_ENV_SOURCE = "env:OPENROUTER_API_KEY";
+export const OPENROUTER_JCODE_SOURCE = "jcode:openrouter.env";
 
 const LABEL = "OpenRouter";
 const DEADLINE_MS = 15_000;
@@ -37,6 +38,8 @@ const OPENROUTER_SOURCES: EnvPiCredentialSources = {
   envSource: OPENROUTER_ENV_SOURCE,
   piProviderId: "openrouter",
   piSource: OPENROUTER_PI_SOURCE,
+  jcodeEnvFile: "openrouter.env",
+  jcodeSource: OPENROUTER_JCODE_SOURCE,
 };
 
 type Dependencies = {
@@ -58,8 +61,14 @@ export type NormalizedOpenRouterPayload = {
 export function resolveOpenRouterCredentials(
   environment: Readonly<Record<string, string | undefined>> = process.env,
   path?: string,
+  jcodePath?: string,
 ): EnvPiCredentialResolution[] {
-  return resolveEnvPiCredentials(OPENROUTER_SOURCES, environment, path);
+  return resolveEnvPiCredentials(
+    OPENROUTER_SOURCES,
+    environment,
+    path,
+    jcodePath,
+  );
 }
 
 export function extractOpenRouterCredential(

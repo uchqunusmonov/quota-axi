@@ -302,12 +302,23 @@ describe("DeepSeek provider", () => {
   });
 
   it("enumerates the environment source even when unset", () => {
-    expect(resolveDeepSeekCredentials({}, "/missing/auth.json")).toEqual([
+    expect(
+      resolveDeepSeekCredentials(
+        {},
+        "/missing/auth.json",
+        "/missing/deepseek.env",
+      ),
+    ).toEqual([
       { status: "missing", source: "env:DEEPSEEK_API_KEY" },
       {
         status: "missing",
         source: "pi:deepseek",
         path: "/missing/auth.json",
+      },
+      {
+        status: "missing",
+        source: "jcode:deepseek.env",
+        path: "/missing/deepseek.env",
       },
     ]);
   });

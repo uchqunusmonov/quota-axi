@@ -55,6 +55,12 @@ import {
   type PiCodexCredentialInspection,
   type PiCodexCredentialResolution,
 } from "./pi-codex-credential.js";
+import {
+  createJcodeCodexCredentialBroker,
+  JCODE_CODEX_SOURCE,
+  type JcodeCodexCredentialBroker,
+  type JcodeCodexCredentialResolution,
+} from "./jcode-codex-credential.js";
 
 const ENDPOINTS = [
   "https://chatgpt.com/backend-api/wham/usage",
@@ -128,10 +134,12 @@ type RawWindow = {
 
 type CodexDependencies = {
   piCodexBroker: PiCodexCredentialBroker;
+  jcodeCodexBroker: JcodeCodexCredentialBroker;
 };
 
 const defaultCodexDependencies: CodexDependencies = {
   piCodexBroker: createPiCodexCredentialBroker(),
+  jcodeCodexBroker: createJcodeCodexCredentialBroker(),
 };
 
 export function createCodexAdapter(
@@ -857,6 +865,87 @@ async function fetchQuotaWithDependencies(
         errorIsDefault = false;
       }
     }
+
+    let jcodeResolution: JcodeCodexCredentialResolution;
+    try {
+      jcodeResolution = await dependencies.jcodeCodexBroker.resolve();
+    } catch {
+      jcodeResolution = { status: "error", path: "" };
+    }
+    const jcodeAccountId =
+      jcodeResolution.status === "available" ||
+      jcodeResolution.status === "expired"
+        ? jcodeResolution.credentials.accountId
+        : undefined;
+    if (jcodeAccountId) accountIds.push(jcodeAccountId);
+
+    const jcodeCandidates: CredentialCandidate<CodexAttemptCredential>[] = [];
+    if (jcodeResolution.status === "available") {
+      jcodeCandidates.push({
+        source: JCODE_CODEX_SOURCE,
+        localState: "valid",
+        credential: {
+          source: "oauth",
+          credentials: jcodeResolution.credentials,
+        },
+      });
+    } else if (jcodeResolution.status === "expired") {
+      jcodeCandidates.push({
+        source: JCODE_CODEX_SOURCE,
+        localState: "expired",
+        refreshable: jcodeResolution.refreshable,
+        credential: {
+          source: "oauth",
+          credentials: jcodeResolution.credentials,
+        },
+      });
+    } else {
+      attempts.push(jcodeCodexSourceAttempt(jcodeResolution));
+      if (
+        jcodeResolution.status === "error" &&
+        (errorIsDefault || statusFromError(finalError) === "auth_required")
+      ) {
+        finalError = "Codex Jcode credential resolution failed";
+        errorIsDefault = false;
+      } else if (errorIsDefault && jcodeResolution.status !== "missing") {
+        finalError = CODEX_SIGN_IN_REQUIRED;
+        errorIsDefault = false;
+      }
+    }
+
+    const jcodeSelection = await selectCredential(
+      jcodeCandidates,
+      (candidate) => attemptCodexCandidate(candidate.credential),
+    );
+    appendSelectionAttempts(attempts, jcodeSelection);
+    if (jcodeSelection.outcome === "quota") {
+      return codexSuccessReport(
+        jcodeSelection.result!,
+        "oauth",
+        attempts,
+        jcodeAccountId,
+      );
+    }
+    if (jcodeSelection.outcome === "transient") {
+      return codexFailureReport(
+        jcodeSelection.transientError ?? finalError,
+        jcodeSelection.retryAfter,
+        attempts,
+        "oauth",
+        laneCacheKey,
+        jcodeAccountId ? [jcodeAccountId] : [],
+      );
+    }
+    if (jcodeSelection.outcome === "all_rejected") {
+      if (errorIsDefault || statusFromError(finalError) === "auth_required") {
+        finalError =
+          jcodeSelection.refreshable ||
+          finalError === CODEX_ACCESS_TOKEN_EXPIRED
+            ? CODEX_ACCESS_TOKEN_EXPIRED
+            : CODEX_SIGN_IN_REQUIRED;
+        errorIsDefault = false;
+      }
+    }
   }
 
   if (account?.kind === "home") {
@@ -1145,17 +1234,58 @@ async function inspectAuthWithDependencies(
     }
   }
   const binary = await resolveCodexBinary();
+  const finalSources: AuthSourceReport[] = [
+    ...sources,
+    {
+      source: "cli-rpc",
+      path: binary.path,
+      status: binary.status,
+      error: binary.status === "missing" ? binary.error : undefined,
+    },
+  ];
+  if (!account || account.includesBuiltinPi) {
+    try {
+      finalSources.push(await dependencies.jcodeCodexBroker.inspect());
+    } catch {
+      finalSources.push({
+        source: JCODE_CODEX_SOURCE,
+        status: "error",
+        error: "credential_resolution_failed",
+        credentialPresent: true,
+      });
+    }
+  }
   return {
     provider: "codex",
-    sources: [
-      ...sources,
-      {
-        source: "cli-rpc",
-        path: binary.path,
-        status: binary.status,
-        error: binary.status === "missing" ? binary.error : undefined,
-      },
-    ],
+    sources: finalSources,
+  };
+}
+
+function jcodeCodexSourceAttempt(
+  resolution: Extract<
+    JcodeCodexCredentialResolution,
+    { status: "missing" | "invalid" | "unsupported" | "error" }
+  >,
+): SourceAttempt {
+  if (resolution.status === "error") {
+    return {
+      source: JCODE_CODEX_SOURCE,
+      status: "failed",
+      error: "credential_resolution_failed",
+      credentialPresent: true,
+    };
+  }
+  const error =
+    resolution.status === "missing"
+      ? "credentials_missing"
+      : resolution.status === "unsupported"
+        ? "unsupported_credential_type"
+        : "credentials_invalid";
+  return {
+    source: JCODE_CODEX_SOURCE,
+    status: "skipped",
+    error,
+    ...(resolution.status === "missing" ? {} : { credentialPresent: true }),
   };
 }
 
